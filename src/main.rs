@@ -5,6 +5,7 @@ use aws_config::BehaviorVersion;
 ///
 /// - `get_cpu_usage`: Asynchronously retrieves the current CPU usage of the system.
 /// - `get_sqs_queue_length`: Asynchronously retrieves the length of the specified SQS queue.
+/// - `publish_cloudwatch_metric`: Publishes QueueBacklog metric to CloudWatch for ASG scaling.
 /// - `get_current_num_procs`: Reads the current number of processes from the Supervisor configuration file.
 /// - `update_supervisor_config`: Updates the number of processes in the Supervisor configuration file.
 /// - `reload_supervisor`: Reloads the Supervisor configuration to apply changes.
@@ -17,8 +18,11 @@ use aws_config::BehaviorVersion;
 /// - `max_num_process`: The maximum number of processes to maintain.
 /// - `supervisor_config_path`: The path to the Supervisor configuration file.
 /// - `queue_url`: The URL of the SQS queue.
+/// - `cloudwatch_namespace`: (Optional) CloudWatch namespace for metrics (default: Custom/SQS).
+/// - `instance_id`: (Optional) EC2 instance ID for CloudWatch dimension.
 ///
 /// The program runs indefinitely, periodically checking the CPU usage and queue length, and adjusting the number of processes as needed.
+/// It also publishes the QueueBacklog metric to CloudWatch for ASG target tracking scaling.
 ///
 /// # Usage
 ///
@@ -41,8 +45,10 @@ use aws_config::BehaviorVersion;
 /// - `test_get_current_num_procs`: Tests that the current number of processes is read correctly from the configuration file.
 /// - `test_update_supervisor_config`: Tests that the Supervisor configuration file is updated correctly.
 /// - `test_reload_supervisor`: Tests that the Supervisor configuration is reloaded correctly (requires `supervisorctl` to be installed and configured).
+use aws_sdk_cloudwatch::types::{Dimension, MetricDatum, StandardUnit};
+use aws_sdk_cloudwatch::Client as CloudWatchClient;
 use aws_sdk_sqs::types::QueueAttributeName;
-use aws_sdk_sqs::{Client, Error};
+use aws_sdk_sqs::Client as SqsClient;
 use clap::Parser;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Write};
@@ -51,6 +57,8 @@ use sysinfo::{CpuRefreshKind, RefreshKind, System};
 use tokio::time::{sleep, Duration};
 const MAX_CPU_USAGE: f32 = 75.0;
 const TIME_INTERVAL: Duration = Duration::from_secs(60);
+const DEFAULT_CLOUDWATCH_NAMESPACE: &str = "Custom/SQS";
+const METRIC_NAME: &str = "QueueBacklog";
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -78,6 +86,18 @@ struct Args {
         value_name = "supervisor_config_path"
     )]
     supervisor_config_path: String,
+
+    /// Sets the CloudWatch namespace for metrics (default: Custom/SQS)
+    #[arg(short = 'n', long = "cloudwatch_namespace", value_name = "cloudwatch_namespace")]
+    cloudwatch_namespace: Option<String>,
+
+    /// Sets the EC2 instance ID for CloudWatch dimension (default: from EC2_INSTANCE_ID env var or "unknown")
+    #[arg(short = 'i', long = "instance_id", value_name = "instance_id")]
+    instance_id: Option<String>,
+
+    /// Enable CloudWatch metric publishing (default: false)
+    #[arg(short = 'p', long = "publish_metrics", default_value = "false")]
+    publish_metrics: bool,
 }
 
 async fn get_cpu_usage() -> f32 {
@@ -88,7 +108,7 @@ async fn get_cpu_usage() -> f32 {
     system.global_cpu_usage()
 }
 
-async fn get_sqs_queue_length(client: &Client, queue_url: &str) -> Result<usize, Error> {
+async fn get_sqs_queue_length(client: &SqsClient, queue_url: &str) -> Result<usize, aws_sdk_sqs::Error> {
     let response = client
         .get_queue_attributes()
         .queue_url(queue_url)
@@ -104,6 +124,35 @@ async fn get_sqs_queue_length(client: &Client, queue_url: &str) -> Result<usize,
         }
     }
     Ok(0)
+}
+
+/// Publish QueueBacklog metric to CloudWatch for ASG scaling
+async fn publish_cloudwatch_metric(
+    cw_client: &CloudWatchClient,
+    namespace: &str,
+    instance_id: &str,
+    total_messages: usize,
+) -> Result<(), aws_sdk_cloudwatch::Error> {
+    let dimension = Dimension::builder()
+        .name("InstanceId")
+        .value(instance_id)
+        .build();
+
+    let metric = MetricDatum::builder()
+        .metric_name(METRIC_NAME)
+        .value(total_messages as f64)
+        .unit(StandardUnit::Count)
+        .dimensions(dimension)
+        .build();
+
+    cw_client
+        .put_metric_data()
+        .namespace(namespace)
+        .metric_data(metric)
+        .send()
+        .await?;
+
+    Ok(())
 }
 
 async fn get_current_num_procs(path: &str) -> io::Result<usize> {
@@ -191,9 +240,13 @@ async fn scaling_loop(
     max_num_process: usize,
     supervisor_config_path: &str,
     queue_url: &str,
+    cloudwatch_namespace: &str,
+    instance_id: &str,
+    publish_metrics: bool,
 ) {
     let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
-    let client = Client::new(&config);
+    let sqs_client = SqsClient::new(&config);
+    let cw_client = CloudWatchClient::new(&config);
     let mut interval = tokio::time::interval(TIME_INTERVAL);
     loop {
         interval.tick().await;
@@ -208,8 +261,22 @@ async fn scaling_loop(
             continue;
         }
 
+        // Get the queue length
+        let queue_length = get_sqs_queue_length(&sqs_client, queue_url).await.unwrap_or(0);
+
+        // Publish CloudWatch metric for ASG scaling if enabled
+        if publish_metrics {
+            if let Err(e) = publish_cloudwatch_metric(&cw_client, cloudwatch_namespace, instance_id, queue_length).await {
+                eprintln!("Failed to publish CloudWatch metric: {:?}", e);
+            } else {
+                println!(
+                    "Published CloudWatch metric: namespace={}, metric={}, value={}, instance_id={}",
+                    cloudwatch_namespace, METRIC_NAME, queue_length, instance_id
+                );
+            }
+        }
+
         // Calculate the number of processes based on the queue length
-        let queue_length = get_sqs_queue_length(&client, queue_url).await.unwrap_or(0);
         let num_procs: usize =
             (queue_length / scale_factor).clamp(min_num_process, max_num_process);
 
@@ -249,9 +316,19 @@ async fn scaling_loop(
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+
+    // Get instance ID from args, env var, or default to "unknown"
+    let instance_id = args.instance_id
+        .or_else(|| std::env::var("EC2_INSTANCE_ID").ok())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    // Get CloudWatch namespace from args or use default
+    let cloudwatch_namespace = args.cloudwatch_namespace
+        .unwrap_or_else(|| DEFAULT_CLOUDWATCH_NAMESPACE.to_string());
+
     println!(
-        "Qscaler started with min_num_process: {}, max_num_process: {}, supervisor_config_path: {}, queue_url: {}",
-        args.min_num_process, args.max_num_process, args.supervisor_config_path, args.queue_url
+        "Qscaler started with min_num_process: {}, max_num_process: {}, supervisor_config_path: {}, queue_url: {}, cloudwatch_namespace: {}, instance_id: {}, publish_metrics: {}",
+        args.min_num_process, args.max_num_process, args.supervisor_config_path, args.queue_url, cloudwatch_namespace, instance_id, args.publish_metrics
     );
 
     scaling_loop(
@@ -260,6 +337,9 @@ async fn main() {
         args.max_num_process,
         &args.supervisor_config_path,
         &args.queue_url,
+        &cloudwatch_namespace,
+        &instance_id,
+        args.publish_metrics,
     )
     .await;
 }
@@ -280,7 +360,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_sqs_queue_length() {
         let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
-        let client = Client::new(&config);
+        let client = SqsClient::new(&config);
         let queue_url =
             "https://sqs.us-west-2.amazonaws.com/XXXXXX/test.fifo";
         let queue_length = get_sqs_queue_length(&client, queue_url).await.unwrap();
