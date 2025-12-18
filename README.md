@@ -43,8 +43,11 @@ The `main` function:
 | `--scale_factor` | `-s` | Message count threshold per process |
 | `--supervisor_config_path` | `-c` | Path to Supervisor config file |
 | `--cloudwatch_namespace` | `-n` | CloudWatch namespace (default: `Custom/SQS`) |
-| `--instance_id` | `-i` | EC2 instance ID (default: `EC2_INSTANCE_ID` env var or "unknown") |
+| `--instance_id` | `-i` | EC2 instance ID (auto-detected from EC2 metadata) |
 | `--publish_metrics` | `-p` | Enable CloudWatch metric publishing (default: false) |
+| `--health_check_url` | `-H` | HTTP endpoint for health check (e.g., `http://localhost/ping`) |
+| `--health_check_failure_threshold` | `-f` | Consecutive failures before action (default: 3) |
+| `--terminate_on_health_failure` | `-t` | Terminate instance on health check failure |
 
 ## Usage
 
@@ -67,20 +70,51 @@ cargo run -- \
   --scale_factor=100 \
   --supervisor_config_path=/etc/supervisor/conf.d/myapp.conf \
   --publish_metrics \
-  --cloudwatch_namespace="Custom/SQS" \
-  --instance_id="i-1234567890abcdef0"
+  --cloudwatch_namespace="Custom/SQS"
 ```
 
-### Using Environment Variable for Instance ID
+### With Health Check (Recommended)
 ```bash
-export EC2_INSTANCE_ID=$(curl -s http://169.254.169.254/latest/meta-data/instance-id)
 cargo run -- \
   --max_num_process=10 \
   --min_num_process=1 \
   --queue_url=https://sqs.us-west-2.amazonaws.com/XXXXXX/my-queue \
   --scale_factor=100 \
   --supervisor_config_path=/etc/supervisor/conf.d/myapp.conf \
-  --publish_metrics
+  --publish_metrics \
+  --health_check_url=http://localhost/ping \
+  --health_check_failure_threshold=3 \
+  --terminate_on_health_failure
+```
+
+## Health Check Feature
+
+The health check feature monitors worker health by calling a local HTTP endpoint (e.g., `http://localhost/ping`).
+
+### How It Works
+
+1. **Health Check**: Every 60 seconds, qscaler calls the configured health check URL
+2. **Heartbeat Metric**: If `--publish_metrics` is enabled, publishes a `Heartbeat` metric (1=healthy, 0=unhealthy)
+3. **Failure Tracking**: Counts consecutive failures
+4. **Auto-termination**: If threshold is reached and `--terminate_on_health_failure` is set, terminates the instance via ASG API
+
+### Health Check Best Practices
+
+Your `/ping` endpoint should return `200 OK` only if:
+- SQS polling thread is alive
+- Event loop is responsive
+- Worker can make progress
+
+❌ Do NOT return 200 just because the process is running.
+
+### CloudWatch Alarm for Health Check
+
+Create a CloudWatch alarm to terminate unhealthy instances:
+
+```
+Metric: Custom/SQS:Heartbeat
+Condition: Heartbeat < 1 for 3 datapoints (3 minutes)
+Action: Terminate EC2 instance
 ```
 
 ## Create Test Messages
@@ -125,10 +159,24 @@ Make sure the instance role has the following permissions:
           "cloudwatch:namespace": "Custom/SQS"
         }
       }
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "autoscaling:TerminateInstanceInAutoScalingGroup"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "autoscaling:ResourceTag/Application": "qscaler"
+        }
+      }
     }
   ]
 }
 ```
+
+> **Note**: The `autoscaling:TerminateInstanceInAutoScalingGroup` permission is only required if using `--terminate_on_health_failure`.
 
 ## Benefits
 
@@ -166,7 +214,8 @@ sudo ./install.sh \
   --min-procs 1 \
   --max-procs 10 \
   --scale-factor 100 \
-  --publish-metrics
+  --publish-metrics \
+  --health-check-url "http://localhost/ping"
 ```
 
 ### Install Script Options
@@ -181,6 +230,9 @@ sudo ./install.sh \
 | `--publish-metrics` | Enable CloudWatch metrics |
 | `--cloudwatch-namespace NS` | CloudWatch namespace (default: Custom/SQS) |
 | `--instance-id ID` | EC2 instance ID (auto-detected) |
+| `--health-check-url URL` | HTTP health check endpoint |
+| `--health-failure-threshold NUM` | Failures before action (default: 3) |
+| `--terminate-on-failure` | Terminate instance on health failure |
 | `--uninstall` | Uninstall qscaler service |
 
 ### Service Management
@@ -222,7 +274,12 @@ SCALE_FACTOR=100
 PUBLISH_METRICS=true
 CLOUDWATCH_NAMESPACE="Custom/SQS"
 INSTANCE_ID="i-1234567890abcdef0"
+HEALTH_CHECK_URL="http://localhost/ping"
+HEALTH_FAILURE_THRESHOLD=3
+TERMINATE_ON_FAILURE=false
 ```
 
 Edit this file and restart the service to apply changes.
+
+> **Note**: The install script uses kebab-case options (e.g., `--queue-url`), but the qscaler binary uses snake_case (e.g., `--queue_url`). The install script handles this conversion automatically.
 

@@ -16,6 +16,9 @@
 #   --publish-metrics         Enable CloudWatch metrics publishing
 #   --cloudwatch-namespace NS CloudWatch namespace (default: Custom/SQS)
 #   --instance-id ID          EC2 instance ID (auto-detected if not provided)
+#   --health-check-url URL    HTTP endpoint for health check (e.g., http://localhost/ping)
+#   --health-failure-threshold NUM  Consecutive failures before action (default: 3)
+#   --terminate-on-failure    Terminate instance on health check failure
 #   --uninstall               Uninstall qscaler service
 #   --help                    Show this help message
 #
@@ -26,7 +29,8 @@
 #     --min-procs 1 \
 #     --max-procs 10 \
 #     --scale-factor 100 \
-#     --publish-metrics
+#     --publish-metrics \
+#     --health-check-url "http://localhost/ping"
 # =============================================================================
 
 set -e
@@ -46,6 +50,9 @@ SUPERVISOR_CONFIG_PATH=""
 PUBLISH_METRICS=false
 CLOUDWATCH_NAMESPACE="Custom/SQS"
 INSTANCE_ID=""
+HEALTH_CHECK_URL=""
+HEALTH_FAILURE_THRESHOLD=3
+TERMINATE_ON_FAILURE=false
 
 # Colors for output
 RED='\033[0;31m'
@@ -164,6 +171,11 @@ SCALE_FACTOR=${SCALE_FACTOR}
 PUBLISH_METRICS=${PUBLISH_METRICS}
 CLOUDWATCH_NAMESPACE="${CLOUDWATCH_NAMESPACE}"
 INSTANCE_ID="${INSTANCE_ID}"
+
+# Health check settings
+HEALTH_CHECK_URL="${HEALTH_CHECK_URL}"
+HEALTH_FAILURE_THRESHOLD=${HEALTH_FAILURE_THRESHOLD}
+TERMINATE_ON_FAILURE=${TERMINATE_ON_FAILURE}
 EOF
 
     chmod 600 "${CONFIG_DIR}/qscaler.conf"
@@ -173,14 +185,7 @@ EOF
 create_systemd_service() {
     print_info "Creating systemd service..."
     
-    # Build the command arguments
-    ARGS="--queue-url \"\${QUEUE_URL}\" --supervisor-config-path \"\${SUPERVISOR_CONFIG_PATH}\" --min-num-process \${MIN_PROCS} --max-num-process \${MAX_PROCS} --scale-factor \${SCALE_FACTOR}"
-    
-    if [ "$PUBLISH_METRICS" = true ]; then
-        ARGS="${ARGS} --publish-metrics --cloudwatch-namespace \"\${CLOUDWATCH_NAMESPACE}\" --instance-id \"\${INSTANCE_ID}\""
-    fi
-    
-    cat > "/etc/systemd/system/${SERVICE_NAME}.service" << EOF
+    cat > "/etc/systemd/system/${SERVICE_NAME}.service" << 'EOF'
 [Unit]
 Description=qscaler - Dynamic Process Scaler for SQS
 Documentation=https://github.com/jacklee2024/qscaler
@@ -189,8 +194,16 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=${CONFIG_DIR}/qscaler.conf
-ExecStart=/bin/bash -c '${INSTALL_DIR}/${BINARY_NAME} --queue-url "\${QUEUE_URL}" --supervisor-config-path "\${SUPERVISOR_CONFIG_PATH}" --min-num-process \${MIN_PROCS} --max-num-process \${MAX_PROCS} --scale-factor \${SCALE_FACTOR} \$([ "\${PUBLISH_METRICS}" = "true" ] && echo "--publish-metrics --cloudwatch-namespace \\"\${CLOUDWATCH_NAMESPACE}\\" --instance-id \\"\${INSTANCE_ID}\\"")'
+EnvironmentFile=/etc/qscaler/qscaler.conf
+ExecStart=/bin/bash -c '/usr/local/bin/qscaler \
+  --queue_url "${QUEUE_URL}" \
+  --supervisor_config_path "${SUPERVISOR_CONFIG_PATH}" \
+  --min_num_process ${MIN_PROCS} \
+  --max_num_process ${MAX_PROCS} \
+  --scale_factor ${SCALE_FACTOR} \
+  $([ "${PUBLISH_METRICS}" = "true" ] && echo "--publish_metrics --cloudwatch_namespace \"${CLOUDWATCH_NAMESPACE}\" --instance_id \"${INSTANCE_ID}\"") \
+  $([ -n "${HEALTH_CHECK_URL}" ] && echo "--health_check_url \"${HEALTH_CHECK_URL}\" --health_check_failure_threshold ${HEALTH_FAILURE_THRESHOLD}") \
+  $([ "${TERMINATE_ON_FAILURE}" = "true" ] && echo "--terminate_on_health_failure")'
 Restart=always
 RestartSec=10
 StandardOutput=journal
@@ -201,7 +214,7 @@ SyslogIdentifier=qscaler
 NoNewPrivileges=false
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=${SUPERVISOR_CONFIG_PATH}
+ReadWritePaths=/etc/supervisor/conf.d
 
 [Install]
 WantedBy=multi-user.target
@@ -262,6 +275,18 @@ while [[ $# -gt 0 ]]; do
             INSTANCE_ID="$2"
             shift 2
             ;;
+        --health-check-url)
+            HEALTH_CHECK_URL="$2"
+            shift 2
+            ;;
+        --health-failure-threshold)
+            HEALTH_FAILURE_THRESHOLD="$2"
+            shift 2
+            ;;
+        --terminate-on-failure)
+            TERMINATE_ON_FAILURE=true
+            shift
+            ;;
         --uninstall)
             check_root
             uninstall
@@ -291,7 +316,7 @@ if [ -z "$SUPERVISOR_CONFIG_PATH" ]; then
 fi
 
 # Get instance ID if not provided and metrics are enabled
-if [ "$PUBLISH_METRICS" = true ]; then
+if [ "$PUBLISH_METRICS" = true ] || [ -n "$HEALTH_CHECK_URL" ]; then
     get_instance_id
 fi
 
@@ -308,6 +333,11 @@ echo "  Publish Metrics:      $PUBLISH_METRICS"
 if [ "$PUBLISH_METRICS" = true ]; then
     echo "  CloudWatch Namespace: $CLOUDWATCH_NAMESPACE"
     echo "  Instance ID:          $INSTANCE_ID"
+fi
+if [ -n "$HEALTH_CHECK_URL" ]; then
+    echo "  Health Check URL:     $HEALTH_CHECK_URL"
+    echo "  Failure Threshold:    $HEALTH_FAILURE_THRESHOLD"
+    echo "  Terminate on Failure: $TERMINATE_ON_FAILURE"
 fi
 echo ""
 
